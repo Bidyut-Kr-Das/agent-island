@@ -2,7 +2,7 @@
 
 Each `## [x.y.z]` section is the release note for tag `vx.y.z`. The release workflow publishes the section that matches the pushed tag, so write the section before you tag.
 
-## [Unreleased]
+## [0.2.10] - 2026-12-01
 
 ### Changed
 - Away no longer needs a phone and is on by default. With Away on and no phone sending, the island does not gate commands: Claude Code's own permission mode decides. With Away off, gated commands show the Allow/Deny card.
