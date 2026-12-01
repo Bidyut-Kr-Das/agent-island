@@ -52,6 +52,10 @@ pub struct Session {
     pub claude_pid: Option<u32>,
     pub terminal_pid: Option<u32>,
     pub changed_at: u64,
+    /// When `finished` was last set (ms): later events (idle notifications) must not restart the label.
+    pub finished_at: u64,
+    /// The user closed this wait's card; cleared once the session stops waiting.
+    pub dismissed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +168,8 @@ impl State {
                     claude_pid: None,
                     terminal_pid: None,
                     changed_at: now,
+                    finished_at: 0,
+                    dismissed: false,
                 });
                 self.sessions.len() - 1
             }
@@ -200,10 +206,12 @@ impl State {
             "Stop" => {
                 s.status = Status::Idle;
                 s.finished = Some(Finish::Ok);
+                s.finished_at = now;
             }
             "StopFailure" => {
                 s.status = Status::Idle;
                 s.finished = Some(Finish::Error);
+                s.finished_at = now;
             }
             "PermissionRequest" if ask => s.status = Status::Waiting(WaitKind::Question),
             "PermissionRequest" | "PreToolUse" if ev.name == "PermissionRequest" || ev.gated => {
@@ -250,6 +258,9 @@ impl State {
         if has_pending && s.status != Status::Waiting(WaitKind::Question) {
             s.status = Status::Waiting(WaitKind::Permission);
         }
+        if !matches!(s.status, Status::Waiting(_)) {
+            s.dismissed = false;
+        }
         req_id
     }
 
@@ -262,6 +273,7 @@ impl State {
             && !pending
         {
             s.status = if any { Status::Waiting(WaitKind::Other) } else { Status::Working };
+            s.dismissed &= any;
         }
     }
 
@@ -279,6 +291,7 @@ impl State {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             s.status = Status::Idle;
             s.finished = None;
+            s.dismissed = false;
         }
     }
 
@@ -856,6 +869,27 @@ mod tests {
         s.apply(&ev("Stop", "a", json!({})), Pids::default(), 9);
         let x = &s.sessions[0];
         assert_eq!((x.changed_at, x.claude_pid, x.terminal_pid), (9, Some(7), Some(8)));
+    }
+
+    #[test]
+    fn finished_at_is_set_only_by_stop() {
+        let mut s = State::default();
+        s.apply(&ev("Stop", "a", json!({})), Pids::default(), 9);
+        s.apply(&ev("Notification", "a", json!({"notification_type": "idle_prompt"})), Pids::default(), 70);
+        assert_eq!((s.sessions[0].finished_at, s.sessions[0].changed_at), (9, 70), "idle notice does not restart the label");
+    }
+
+    #[test]
+    fn dismiss_lasts_until_the_session_stops_waiting() {
+        let mut s = State::default();
+        go(&mut s, "PreToolUse", "a", json!({"tool_name": "AskUserQuestion"}));
+        s.sessions[0].dismissed = true;
+        go(&mut s, "PermissionRequest", "a", json!({"tool_name": "AskUserQuestion"}));
+        assert!(s.sessions[0].dismissed, "same question");
+        go(&mut s, "PostToolUse", "a", json!({"tool_name": "AskUserQuestion"}));
+        assert!(!s.sessions[0].dismissed, "answered");
+        go(&mut s, "PreToolUse", "a", json!({"tool_name": "AskUserQuestion"}));
+        assert!(!s.sessions[0].dismissed, "a new question shows its card");
     }
 
     #[test]

@@ -32,9 +32,14 @@ pub fn load_chat(path: &Path) -> Option<i64> {
     read(path)["phone_chat"].as_i64()
 }
 
-/// Anything missing or unreadable is false.
+/// Away is on unless saved off: anything missing or unreadable is true.
 pub fn load_away(path: &Path) -> bool {
-    read(path)["away"] == true
+    read(path)["away"] != false
+}
+
+/// Send to Telegram is on unless saved off: anything missing or unreadable is true.
+pub fn load_telegram(path: &Path) -> bool {
+    read(path)["telegram"] != false
 }
 
 /// Replaces one key and keeps the rest. Unreadable or non-object content starts from `{}`.
@@ -173,7 +178,6 @@ pub fn forget(path: &Path) {
 
 fn forget_with(path: &Path, run_name: &str) {
     autostart_with(path, None, run_name, None);
-    let _ = set(path, "away", false.into());
     let _ = set(path, "phone_chat", serde_json::Value::Null);
 }
 
@@ -199,9 +203,10 @@ mod tests {
         let name = RunGuard(format!("AgentIslandsTestForget{}", std::process::id()));
         let name = &name.0;
         set(&p, "phone_chat", serde_json::json!(42)).unwrap();
-        set(&p, "away", serde_json::json!(true)).unwrap();
+        set(&p, "away", serde_json::json!(false)).unwrap();
         autostart_with(&p, Some("t:1"), name, Some(&exe()));
         forget_with(&p, name);
+        // Away does not depend on the phone: unpairing keeps it.
         assert_eq!((load_chat(&p), load_away(&p), load_token(&p), get_run(name)), (None, false, None, None));
     }
 
@@ -298,15 +303,16 @@ mod tests {
     #[test]
     fn away_roundtrip_keeps_side_and_chat() {
         let p = tmp("away");
-        assert!(!load_away(&p));
+        assert!(load_away(&p) && load_telegram(&p), "on by default");
         save_to(&p, Side::Right).unwrap();
         set(&p, "phone_chat", serde_json::json!(42)).unwrap();
-        set(&p, "away", serde_json::json!(true)).unwrap();
-        assert_eq!((load_away(&p), load_from(&p), load_chat(&p)), (true, Side::Right, Some(42)));
         set(&p, "away", serde_json::json!(false)).unwrap();
-        assert!(!load_away(&p));
+        set(&p, "telegram", serde_json::json!(false)).unwrap();
+        assert_eq!((load_away(&p), load_telegram(&p), load_from(&p), load_chat(&p)), (false, false, Side::Right, Some(42)));
+        set(&p, "away", serde_json::json!(true)).unwrap();
+        assert!(load_away(&p));
         std::fs::write(&p, "not json").unwrap();
-        assert!(!load_away(&p));
+        assert!(load_away(&p) && load_telegram(&p));
     }
 
     #[test]

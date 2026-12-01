@@ -100,14 +100,17 @@ Replies:
 
 Messages pass through Telegram's servers.
 
-Disconnect: right-click the island, choose the **Phone** row, then **Disconnect**. It also removes the stored token and the login entry. Disconnect is the reliable way to stop listening: removing the token in `/plugin` may leave the variable unset rather than empty, and then the island keeps the token it has.
+Pause: right-click the island, open the **Telegram** section, and turn off **Send to Telegram**. All Telegram traffic stops; the phone stays paired.
+
+Disconnect: right-click the island, open the **Telegram** section, then **Disconnect**. It also removes the stored token and the login entry. Disconnect is the reliable way to stop listening: removing the token in `/plugin` may leave the variable unset rather than empty, and then the island keeps the token it has.
 
 ## Away mode
 
-Away mode sends everything to Telegram while you are away from the PC. Right-click the island, open **Settings**, and turn on **Away**. It needs a paired phone.
+Away decides where gated commands (`rm`, `git push`, `npm install` and the like) go. Right-click the island and open **Settings**. Away is on by default.
 
-- **Away off.** Telegram stays silent and everything is instant at the PC.
-- **Away on.** Every event goes to Telegram, and the pill outline turns amber. Permission cards and Claude's questions wait up to 10 minutes for you, then the normal terminal prompt takes over.
+- **Away off.** Gated commands show an Allow/Deny card on the island. Telegram stays silent.
+- **Away on, no phone sending.** The island does not gate. Claude Code's own permission mode decides (auto mode runs the command). No card, no prompt.
+- **Away on, phone paired and Send to Telegram on.** Every event goes to Telegram, and the pill outline turns amber. Permission cards and Claude's questions wait up to 10 minutes for you, then the normal terminal prompt takes over.
 - **Questions from the phone.** Claude's questions arrive with one button per option. Multi-choice questions also get **Done**. Reply with text to give your own answer.
 - **Turning Away off** releases everything that is waiting.
 
@@ -120,7 +123,7 @@ Send these to your bot from the paired phone. Commands from any other chat are i
 - `/away on|off` turns Away on or off.
 - `/help` lists the commands.
 
-`/open` and `/claude` need Away on. `/away` and `/help` always work. They need [zoxide](https://github.com/ajeetdsouza/zoxide) and Windows Terminal installed. The bot replies with the folder it opened, or why it could not.
+`/open` and `/claude` need Away and Send to Telegram on. `/away` and `/help` always work. They need [zoxide](https://github.com/ajeetdsouza/zoxide) and Windows Terminal installed. The bot replies with the folder it opened, or why it could not.
 
 **Listening for commands.** While a phone is paired, the island stays running with an empty pill, so it can hear commands even with no Claude session open.
 

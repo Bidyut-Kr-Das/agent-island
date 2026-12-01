@@ -498,18 +498,25 @@ pub fn permission_card(ui: &mut egui::Ui, core: &Core, req_id: u64, armed: bool,
     (r, k.map(|k| if k == 0 { Reply::Deny } else { Reply::Allow }))
 }
 
-/// Waiting card for session `id` (spec 7.5). Returns its rect and whether "Go to terminal" was clicked.
-pub fn waiting_card(ui: &mut egui::Ui, core: &Core, id: &str, pill: Rect, side: Side, t: f64) -> (Rect, bool) {
-    let Some(s) = core.state.sessions.iter().find(|s| s.id == id) else { return (Rect::NOTHING, false) };
-    let (r, k) = card(ui, core, s, id, waiting_text(s.status), None, None, &[("Go to terminal", BTN_BG, FG, true)], true, pill, side, t);
-    (r, k.is_some())
+/// Waiting card for session `id` (spec 7.5), with a × in the top-right corner.
+/// Returns its rect, whether "Go to terminal" was clicked, and whether × was clicked.
+pub fn waiting_card(ui: &mut egui::Ui, core: &Core, id: &str, pill: Rect, side: Side, t: f64) -> (Rect, bool, bool) {
+    let Some(s) = core.state.sessions.iter().find(|s| s.id == id) else { return (Rect::NOTHING, false, false) };
+    let (r, k) = card(ui, core, s, id, waiting_text(s.status), Some("×".into()), None, &[("Go to terminal", BTN_BG, FG, true)], true, pill, side, t);
+    // card() paints the corner text right-aligned at the 17 px inset, centered 25 px below the top.
+    let x = Rect::from_center_size(pos2(r.right() - 20.0, r.top() + 25.0), vec2(24.0, 24.0));
+    let close = ui.interact(x, Id::unique(("close", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Dismiss").clicked();
+    (r, k.is_some(), close)
 }
+
+/// The finished label shows this long (ms) after the turn ends; the blob keeps its done look.
+pub const FINISHED_MS: u64 = 10_000;
 
 /// Finished label beside the topmost finished blob (spec 7.6, island-left.html state 4).
 /// Returns its rect and the session to open when clicked.
-pub fn finished_pill(ui: &mut egui::Ui, core: &Core, pill: Rect, side: Side) -> (Rect, Option<String>) {
+pub fn finished_pill(ui: &mut egui::Ui, core: &Core, pill: Rect, side: Side, now: u64) -> (Rect, Option<String>) {
     let sessions = &core.state.sessions;
-    let Some((i, bold, muted)) = finished_label(sessions) else { return (Rect::NOTHING, None) };
+    let Some((i, bold, muted)) = finished_label(sessions, now) else { return (Rect::NOTHING, None) };
     let p = ui.painter().clone();
     let g = layout(&p, &[(&bold, fmt(12.5, "geist", FG)), (" ", fmt(12.5, "geist", FG2)), (muted, fmt(12.5, "geist", FG2))], f32::INFINITY, 1);
     let r = label_rect(pill, i, g.size() + vec2(26.0, 14.0), side);
@@ -545,7 +552,7 @@ pub fn current_view(core: &Core, expanded: bool) -> View {
     let st = &core.state;
     if let Some(p) = st.permissions.iter().find(|p| !p.timed_out) {
         View::Permission(p.req_id)
-    } else if let Some(s) = st.sessions.iter().find(|s| matches!(s.status, Status::Waiting(_))) {
+    } else if let Some(s) = st.sessions.iter().find(|s| matches!(s.status, Status::Waiting(_)) && !s.dismissed) {
         View::Waiting(s.id.clone())
     } else if expanded {
         View::Panel
@@ -564,9 +571,11 @@ pub fn of_n(q: &VecDeque<Permission>) -> Option<String> {
     (n > 1).then(|| format!("1 of {n}"))
 }
 
-/// (index of the topmost finished blob, bold part, muted part) for the finished label.
-pub fn finished_label(sessions: &[Session]) -> Option<(usize, String, &'static str)> {
-    let done: Vec<usize> = (0..sessions.len()).filter(|&i| BlobState::of(sessions[i].status, sessions[i].finished) == BlobState::Done).collect();
+/// (index of the topmost finished blob, bold part, muted part) for the finished label, counting only
+/// turns that ended in the last FINISHED_MS.
+pub fn finished_label(sessions: &[Session], now: u64) -> Option<(usize, String, &'static str)> {
+    let fresh = |s: &Session| BlobState::of(s.status, s.finished) == BlobState::Done && now.saturating_sub(s.finished_at) < FINISHED_MS;
+    let done: Vec<usize> = (0..sessions.len()).filter(|&i| fresh(&sessions[i])).collect();
     let &i = done.first()?;
     Some(match (done.len(), sessions[i].finished) {
         (1, Some(Finish::Error)) => (i, sessions[i].project.clone(), "stopped with an error"),
@@ -595,23 +604,13 @@ const SET_PAD: f32 = 16.0;
 const SET_ROW: f32 = 30.0;
 const AWAY_ROW: f32 = 34.0;
 const SEG_W: [f32; 2] = [46.0, 52.0];
-const LINK_W: f32 = 64.0;
 const TRACK: Color32 = Color32::from_rgb(0x12, 0x13, 0x17);
 const SEG_ON: Color32 = Color32::from_rgb(0x2e, 0x30, 0x38);
 const LINK_RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 
-fn has_phone(phone: &PhoneStatus) -> bool {
-    !matches!(phone, PhoneStatus::Off)
-}
-
-pub fn settings_h(phone: &PhoneStatus) -> f32 {
-    let top = 14.0 + 16.0 + 12.0 + SET_ROW + 14.0;
-    top + if has_phone(phone) { 8.0 + AWAY_ROW + 10.0 + 1.0 + 10.0 + phone_row_h(phone) } else { 0.0 }
-}
-
-/// Paired adds the "Listening for commands" sub-line, laid out like the Away row.
-fn phone_row_h(phone: &PhoneStatus) -> f32 {
-    if matches!(phone, PhoneStatus::Paired) { AWAY_ROW } else { SET_ROW }
+/// Card height: the layout's last row plus bottom padding.
+pub fn settings_h(phone: &PhoneStatus, open: bool) -> f32 {
+    settings_layout(Rect::from_min_size(Pos2::ZERO, vec2(SET_W, 0.0)), phone, open).bottom + 14.0
 }
 
 /// Every control's rect, so alignment can be tested without drawing.
@@ -619,15 +618,20 @@ pub struct SettingsLayout {
     pub title: Pos2,
     pub side_track: Rect,
     pub side_segs: [Rect; 2],
-    pub away_row: Option<Rect>,
-    pub away_switch: Option<Rect>,
-    pub away_enabled: bool,
+    pub away_row: Rect,
+    pub away_switch: Rect,
     pub divider_y: Option<f32>,
+    /// The Telegram header: a click opens or closes the section below it.
+    pub phone_head: Option<Rect>,
+    pub send_row: Option<Rect>,
+    pub send_switch: Option<Rect>,
+    /// The pairing line while pairing, else the Disconnect row.
     pub phone_row: Option<Rect>,
     pub disconnect: Option<Rect>,
+    pub bottom: f32,
 }
 
-pub fn settings_layout(card: Rect, phone: &PhoneStatus) -> SettingsLayout {
+pub fn settings_layout(card: Rect, phone: &PhoneStatus, open: bool) -> SettingsLayout {
     let (l, r) = (card.left() + SET_PAD, card.right() - SET_PAD);
     let mut y = card.top() + 14.0;
     let title = pos2(l, y);
@@ -637,31 +641,74 @@ pub fn settings_layout(card: Rect, phone: &PhoneStatus) -> SettingsLayout {
     let x0 = track.left() + 3.0;
     let seg = |x: f32, w: f32| Rect::from_min_size(pos2(x, track.top() + 3.0), vec2(w, 22.0));
     let side_segs = [seg(x0, SEG_W[0]), seg(x0 + SEG_W[0], SEG_W[1])];
-    let mut out = SettingsLayout { title, side_track: track, side_segs, away_row: None, away_switch: None, away_enabled: false, divider_y: None, phone_row: None, disconnect: None };
-    if has_phone(phone) {
-        y += SET_ROW + 8.0;
-        out.away_row = Some(Rect::from_min_max(pos2(l, y), pos2(r, y + AWAY_ROW)));
-        out.away_switch = Some(Rect::from_min_size(pos2(r - 34.0, y + (AWAY_ROW - 20.0) / 2.0), vec2(34.0, 20.0)));
-        out.away_enabled = matches!(phone, PhoneStatus::Paired);
-        y += AWAY_ROW + 10.0;
-        out.divider_y = Some(y);
-        y += 1.0 + 10.0;
-        let h = phone_row_h(phone);
-        out.phone_row = Some(Rect::from_min_max(pos2(l, y), pos2(r, y + h)));
-        if out.away_enabled {
-            out.disconnect = Some(Rect::from_min_size(pos2(r - LINK_W, y), vec2(LINK_W, h)));
-        }
+    y += SET_ROW + 8.0;
+    let switch = |y: f32| Rect::from_min_size(pos2(r - 34.0, y + (AWAY_ROW - 20.0) / 2.0), vec2(34.0, 20.0));
+    let row = |y: f32, h: f32| Rect::from_min_max(pos2(l, y), pos2(r, y + h));
+    let mut out = SettingsLayout {
+        title, side_track: track, side_segs, away_row: row(y, AWAY_ROW), away_switch: switch(y),
+        divider_y: None, phone_head: None, send_row: None, send_switch: None, phone_row: None, disconnect: None, bottom: y + AWAY_ROW,
+    };
+    if matches!(phone, PhoneStatus::Off) {
+        return out;
     }
+    y += AWAY_ROW + 10.0;
+    out.divider_y = Some(y);
+    y += 1.0 + 6.0;
+    out.phone_head = Some(row(y, SET_ROW));
+    y += SET_ROW;
+    if open {
+        if matches!(phone, PhoneStatus::Paired) {
+            y += 4.0;
+            out.send_row = Some(row(y, AWAY_ROW));
+            out.send_switch = Some(switch(y));
+            y += AWAY_ROW + 4.0;
+            let d = row(y, SET_ROW);
+            out.phone_row = Some(d);
+            out.disconnect = Some(Rect::from_min_max(pos2(r - 72.0, d.top()), d.max));
+        } else {
+            out.phone_row = Some(row(y, SET_ROW));
+        }
+        y += SET_ROW;
+    }
+    out.bottom = y;
     out
 }
 
-/// Settings card beside the pill, top-aligned with it (mockup A): Side segmented control, Away switch,
-/// Phone status. Returns its rect, the side clicked, the away value clicked and whether Disconnect was clicked.
-pub fn settings_card(ui: &mut egui::Ui, pill: Rect, side: Side, away: bool, phone: &PhoneStatus) -> (Rect, Option<Side>, Option<bool>, bool) {
+/// What the user clicked on the settings card this frame.
+#[derive(Default)]
+pub struct SettingsClick {
+    pub side: Option<Side>,
+    pub away: Option<bool>,
+    pub telegram: Option<bool>,
+    pub disconnect: bool,
+    /// The Telegram header: open or close its section.
+    pub toggle: bool,
+}
+
+/// The switch states the settings card shows.
+pub struct Switches {
+    pub away: bool,
+    /// Telegram gets traffic now (Away on, Send to Telegram on, paired).
+    pub routed: bool,
+    pub telegram: bool,
+}
+
+/// Away sub-line: where gated commands go now.
+pub fn away_line(s: &Switches) -> &'static str {
+    match (s.away, s.routed) {
+        (true, true) => "Gated commands go to Telegram",
+        (true, false) => "Claude Code decides gated commands",
+        (false, _) => "Gated commands ask here",
+    }
+}
+
+/// Settings card beside the pill, top-aligned with it (mockup A): Side, Away, and a Telegram section
+/// that opens on a click (Send to Telegram switch, Disconnect, or the pairing line).
+pub fn settings_card(ui: &mut egui::Ui, pill: Rect, side: Side, sw: &Switches, open: bool, phone: &PhoneStatus) -> (Rect, SettingsClick) {
     let p = ui.painter().clone();
-    let h = settings_h(phone);
+    let h = settings_h(phone, open);
     let r = Rect::from_min_size(pos2(beside(pill, SET_W, side), pill.top().min(WIN_H - MARGIN - h).max(MARGIN)), vec2(SET_W, h));
-    let lay = settings_layout(r, phone);
+    let lay = settings_layout(r, phone, open);
     p.add(Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(128) }.as_shape(r, 10.0));
     p.rect(r, 10.0, BG, Stroke::new(1.0, Color32::from_white_alpha(31)), StrokeKind::Inside);
     // Text vertically centred on `y`.
@@ -671,10 +718,15 @@ pub fn settings_card(ui: &mut egui::Ui, pill: Rect, side: Side, away: bool, phon
         p.galley(pos2(x, y - g.size().y / 2.0), g, c);
         w
     };
+    let toggle = |rect: Rect, on: bool| {
+        p.rect_filled(rect, 10.0, if on { WARN } else { SEG_ON });
+        let knob_x = if on { rect.right() - 2.0 - 8.0 } else { rect.left() + 2.0 + 8.0 };
+        p.circle_filled(pos2(knob_x, rect.center().y), 8.0, if on { BG } else { FG2 });
+    };
+    let mut click = SettingsClick::default();
     text(lay.title.x, lay.title.y + 8.0, "Settings", 13.0, FG);
     text(lay.title.x, lay.side_track.center().y, "Side", 12.5, FG2);
     p.rect(lay.side_track, 14.0, TRACK, Stroke::new(1.0, Color32::from_white_alpha(20)), StrokeKind::Inside);
-    let mut side_click = None;
     for (k, (seg, name)) in lay.side_segs.iter().zip(["Left", "Right"]).enumerate() {
         let on = (k == 1) == (side == Side::Right);
         if on {
@@ -684,44 +736,54 @@ pub fn settings_card(ui: &mut egui::Ui, pill: Rect, side: Side, away: bool, phon
         let g = layout(&p, &[(name, fmt(12.0, "geist", c))], f32::INFINITY, 1);
         p.galley(seg.center() - g.size() / 2.0, g, c);
         if ui.interact(*seg, Id::unique(("side", k)), Sense::click()).clicked() {
-            side_click = Some(if k == 0 { Side::Left } else { Side::Right });
+            click.side = Some(if k == 0 { Side::Left } else { Side::Right });
         }
     }
-    let (mut away_click, mut disconnect) = (None, false);
-    if let (Some(row), Some(sw)) = (lay.away_row, lay.away_switch) {
-        let k = if lay.away_enabled { 1.0 } else { 0.4 };
-        let dim = |c: Color32| c.linear_multiply(k);
-        text(row.left(), row.top() + 8.0, "Away", 12.5, dim(FG2));
-        let sub = if lay.away_enabled { "Phone commands on; starts at login" } else { "Pair a phone first" };
-        text(row.left(), row.bottom() - 7.0, sub, 11.0, dim(FG3));
-        let on = away && lay.away_enabled;
-        p.rect_filled(sw, 10.0, dim(if on { WARN } else { SEG_ON }));
-        let knob_x = if on { sw.right() - 2.0 - 8.0 } else { sw.left() + 2.0 + 8.0 };
-        p.circle_filled(pos2(knob_x, sw.center().y), 8.0, dim(if on { BG } else { FG2 }));
-        if lay.away_enabled && ui.interact(sw, Id::unique("away"), Sense::click()).clicked() {
-            away_click = Some(!away);
-        }
+    let row = lay.away_row;
+    text(row.left(), row.top() + 8.0, "Away", 12.5, FG2);
+    text(row.left(), row.bottom() - 7.0, away_line(sw), 11.0, FG3);
+    toggle(lay.away_switch, sw.away);
+    if ui.interact(lay.away_switch, Id::unique("away"), Sense::click()).clicked() {
+        click.away = Some(!sw.away);
     }
-    if let (Some(y), Some(row)) = (lay.divider_y, lay.phone_row) {
+    if let (Some(y), Some(head)) = (lay.divider_y, lay.phone_head) {
         p.hline(r.left()..=r.right(), y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(18)));
-        let mut x = row.left();
-        if lay.away_enabled {
-            // Same two-line layout as the Away row; the dot sits on the first line.
-            p.circle_filled(pos2(x + 3.5, row.top() + 8.0), 3.5, OK);
-            x += 7.0 + 6.0;
-            text(x, row.top() + 8.0, "Phone paired", 12.5, FG2);
-            text(x, row.bottom() - 7.0, "Listening for commands", 11.0, FG3);
-        } else {
-            let line = phone.pairing_line();
-            text(x, row.center().y, line.as_deref().unwrap_or("Not paired"), 12.5, FG2);
+        text(head.left(), head.center().y, "Telegram", 12.5, FG2);
+        let (state, dot) = match phone {
+            PhoneStatus::Paired if sw.telegram => ("On", OK),
+            PhoneStatus::Paired => ("Paused", FG3),
+            _ => ("Not paired", FG3),
+        };
+        // Chevron at the right edge: points down when open, right when closed.
+        let c = pos2(head.right() - 4.0, head.center().y);
+        let pts = if open { [c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)] } else { [c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)] };
+        p.line(pts.to_vec(), Stroke::new(1.5, FG3));
+        let g = layout(&p, &[(state, fmt(12.0, "geist", FG3))], f32::INFINITY, 1);
+        let x = head.right() - 16.0 - g.size().x;
+        p.galley(pos2(x, head.center().y - g.size().y / 2.0), g, FG3);
+        p.circle_filled(pos2(x - 9.0, head.center().y), 3.5, dot);
+        click.toggle = ui.interact(head, Id::unique("phone_head"), Sense::click()).clicked();
+    }
+    if let (Some(row), Some(s)) = (lay.send_row, lay.send_switch) {
+        text(row.left(), row.top() + 8.0, "Send to Telegram", 12.5, FG2);
+        text(row.left(), row.bottom() - 7.0, if sw.telegram { "Listening for commands" } else { "Paused; still paired" }, 11.0, FG3);
+        toggle(s, sw.telegram);
+        if ui.interact(s, Id::unique("telegram"), Sense::click()).clicked() {
+            click.telegram = Some(!sw.telegram);
         }
+    }
+    if let Some(row) = lay.phone_row {
         if let Some(link) = lay.disconnect {
+            text(row.left(), row.center().y, "Unpair this phone", 12.0, FG3);
             let g = layout(&p, &[("Disconnect", fmt(12.0, "geist", LINK_RED))], f32::INFINITY, 1);
             p.galley(pos2(link.right() - g.size().x, link.center().y - g.size().y / 2.0), g, LINK_RED);
-            disconnect = ui.interact(link, Id::unique("disconnect"), Sense::click()).clicked();
+            click.disconnect = ui.interact(link, Id::unique("disconnect"), Sense::click()).clicked();
+        } else {
+            let line = phone.pairing_line();
+            text(row.left(), row.center().y, line.as_deref().unwrap_or("Not paired"), 12.5, FG2);
         }
     }
-    (r, side_click, away_click, disconnect)
+    (r, click)
 }
 
 #[cfg(test)]
@@ -737,7 +799,7 @@ mod tests {
     fn sess(id: &str, changed_at: u64) -> Session {
         Session {
             id: id.into(), parent: String::new(), project: id.into(), cwd: String::new(), transcript: String::new(), color: 0, status: Status::Idle,
-            todos: vec![], finished: None, claude_pid: None, terminal_pid: None, changed_at,
+            todos: vec![], finished: None, claude_pid: None, terminal_pid: None, changed_at, finished_at: 0, dismissed: false,
         }
     }
 
@@ -788,53 +850,49 @@ mod tests {
 
     #[test]
     fn settings_rows_by_phone_status() {
-        let card = |p: &PhoneStatus| settings_layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(SET_W, settings_h(p))), p);
-        let off = card(&PhoneStatus::Off);
-        assert!(off.away_row.is_none() && off.divider_y.is_none() && off.phone_row.is_none());
+        let card = |p: &PhoneStatus, open: bool| settings_layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(SET_W, settings_h(p, open))), p, open);
+        let off = card(&PhoneStatus::Off, true);
+        assert!(off.divider_y.is_none() && off.phone_head.is_none() && off.phone_row.is_none(), "Away alone without a phone");
         for p in [pairing(), PhoneStatus::Paired] {
-            let l = card(&p);
-            assert!(l.away_row.is_some() && l.divider_y.is_some() && l.phone_row.is_some());
-            assert!(l.phone_row.unwrap().bottom() + 14.0 <= settings_h(&p), "bottom padding");
+            let closed = card(&p, false);
+            assert!(closed.phone_head.is_some() && closed.phone_row.is_none() && closed.send_switch.is_none(), "closed: header only");
+            let l = card(&p, true);
+            assert!(l.phone_row.unwrap().bottom() + 14.0 <= settings_h(&p, true), "bottom padding");
+            assert!(settings_h(&p, false) < settings_h(&p, true));
         }
-        assert!(settings_h(&PhoneStatus::Off) < settings_h(&PhoneStatus::Paired));
-        assert!(card(&pairing()).disconnect.is_none() && card(&PhoneStatus::Paired).disconnect.is_some());
+        assert!(settings_h(&PhoneStatus::Off, false) < settings_h(&PhoneStatus::Paired, false));
+        assert!(card(&pairing(), true).send_switch.is_none() && card(&pairing(), true).disconnect.is_none());
+        assert!(card(&PhoneStatus::Paired, true).send_switch.is_some() && card(&PhoneStatus::Paired, true).disconnect.is_some());
     }
 
     #[test]
     fn controls_right_aligned() {
-        let c = Rect::from_min_size(pos2(50.0, 8.0), vec2(SET_W, settings_h(&PhoneStatus::Paired)));
-        let l = settings_layout(c, &PhoneStatus::Paired);
+        let c = Rect::from_min_size(pos2(50.0, 8.0), vec2(SET_W, settings_h(&PhoneStatus::Paired, true)));
+        let l = settings_layout(c, &PhoneStatus::Paired, true);
         let want = c.right() - 16.0;
         assert_eq!(l.side_track.right(), want, "segmented control");
         assert_eq!(l.side_segs[1].right() + 3.0, want);
-        assert_eq!(l.away_switch.unwrap().right(), want, "switch");
+        assert_eq!(l.away_switch.right(), want, "away switch");
+        assert_eq!(l.send_switch.unwrap().right(), want, "send switch");
         assert_eq!(l.disconnect.unwrap().right(), want, "disconnect");
         assert_eq!(l.title.x, c.left() + 16.0);
     }
 
     #[test]
-    fn paired_phone_row_fits_listening_line() {
-        let card = |p: &PhoneStatus| settings_layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(SET_W, settings_h(p))), p);
-        let l = card(&PhoneStatus::Paired);
-        assert_eq!(l.phone_row.unwrap().height(), AWAY_ROW, "two lines like the Away row");
-        assert_eq!(l.disconnect.unwrap().center().y, l.phone_row.unwrap().center().y);
-        assert_eq!(card(&pairing()).phone_row.unwrap().height(), SET_ROW);
-    }
-
-    #[test]
-    fn away_switch_disabled_unless_paired() {
-        let c = Rect::from_min_size(pos2(0.0, 0.0), vec2(SET_W, 200.0));
-        assert!(!settings_layout(c, &pairing()).away_enabled);
-        assert!(settings_layout(c, &PhoneStatus::Paired).away_enabled);
-        assert!(settings_layout(c, &PhoneStatus::Off).away_switch.is_none());
-    }
-
-    #[test]
-    fn switch_centred_in_away_row() {
-        let c = Rect::from_min_size(pos2(0.0, 0.0), vec2(SET_W, settings_h(&PhoneStatus::Paired)));
-        let l = settings_layout(c, &PhoneStatus::Paired);
-        assert_eq!(l.away_switch.unwrap().center().y, l.away_row.unwrap().center().y);
+    fn switches_centred_in_their_rows() {
+        let c = Rect::from_min_size(pos2(0.0, 0.0), vec2(SET_W, settings_h(&PhoneStatus::Paired, true)));
+        let l = settings_layout(c, &PhoneStatus::Paired, true);
+        assert_eq!(l.away_switch.center().y, l.away_row.center().y);
+        assert_eq!(l.send_switch.unwrap().center().y, l.send_row.unwrap().center().y);
         assert_eq!(l.side_track.center().y, c.top() + 14.0 + 16.0 + 12.0 + SET_ROW / 2.0);
+    }
+
+    #[test]
+    fn away_line_says_where_gated_commands_go() {
+        let s = |away, routed| Switches { away, routed, telegram: true };
+        assert_eq!(away_line(&s(true, true)), "Gated commands go to Telegram");
+        assert_eq!(away_line(&s(true, false)), "Claude Code decides gated commands");
+        assert_eq!(away_line(&s(false, false)), "Gated commands ask here");
     }
 
     #[test]
@@ -1080,17 +1138,37 @@ mod tests {
     #[test]
     fn finished_count_reflects_unseen() {
         let mut v = vec![sess("a", 1), sess("b", 2), sess("c", 3)];
-        assert_eq!(finished_label(&v), None);
+        assert_eq!(finished_label(&v, 0), None);
         v[1].finished = Some(Finish::Ok);
-        assert_eq!(finished_label(&v), Some((1, "b".into(), "finished")));
+        assert_eq!(finished_label(&v, 0), Some((1, "b".into(), "finished")));
         v[1].finished = Some(Finish::Error);
-        assert_eq!(finished_label(&v), Some((1, "b".into(), "stopped with an error")));
+        assert_eq!(finished_label(&v, 0), Some((1, "b".into(), "stopped with an error")));
         v[2].finished = Some(Finish::Ok);
-        assert_eq!(finished_label(&v), Some((1, "2".into(), "finished")), "topmost blob, count");
+        assert_eq!(finished_label(&v, 0), Some((1, "2".into(), "finished")), "topmost blob, count");
         v[1].status = Status::Working;
-        assert_eq!(finished_label(&v), Some((2, "c".into(), "finished")), "only idle finished blobs count");
+        assert_eq!(finished_label(&v, 0), Some((2, "c".into(), "finished")), "only idle finished blobs count");
         v[2].finished = None; // mark_seen
-        assert_eq!(finished_label(&v), None);
+        assert_eq!(finished_label(&v, 0), None);
+    }
+
+    #[test]
+    fn finished_label_hides_after_a_while() {
+        let mut v = vec![sess("a", 1)];
+        v[0].finished = Some(Finish::Ok);
+        v[0].finished_at = 5;
+        assert!(finished_label(&v, 5 + FINISHED_MS - 1).is_some());
+        assert_eq!(finished_label(&v, 5 + FINISHED_MS), None);
+        assert_eq!(BlobState::of(v[0].status, v[0].finished), BlobState::Done, "the blob keeps its done look");
+    }
+
+    #[test]
+    fn dismissed_wait_frees_the_pill() {
+        let mut c = Core::new(std::sync::mpsc::channel().0);
+        c.state.sessions = vec![sess("a", 1)];
+        c.state.sessions[0].status = Status::Waiting(WaitKind::Question);
+        c.state.sessions[0].dismissed = true;
+        assert_eq!(current_view(&c, false), View::Pill);
+        assert!(shows_settings(&current_view(&c, false)));
     }
 
     #[test]

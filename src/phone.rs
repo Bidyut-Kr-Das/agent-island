@@ -137,7 +137,7 @@ pub struct Phone {
     tx: Option<Sender<Msg>>,
     /// Paired Telegram chat; 0 = unpaired, sends are skipped. Shared with the link's sender thread.
     pub chat: Arc<AtomicI64>,
-    /// Away mode, shared with the pipe server: while unset, `on_event` sends nothing.
+    /// Telegram routing (Away on, Send to Telegram on, paired), shared with the pipe server: while unset, `on_event` sends nothing.
     pub away: Arc<AtomicBool>,
     /// Telegram message id to the session it was sent for.
     pub sent: HashMap<i64, String>,
@@ -366,7 +366,7 @@ impl Phone {
                     Some(Ok(Cmd::Help)) => { self.say(command::HELP, vec![]); return Action::None; }
                     Some(Ok(c)) => {
                         if !self.away.load(Ordering::Relaxed) {
-                            self.say("Turn Away on to use commands", vec![]);
+                            self.say("Turn on Away and Send to Telegram to use commands", vec![]);
                         } else if let Some(o) = self.out() {
                             (self.run_cmd)(c, o.clone());
                         }
@@ -649,7 +649,7 @@ mod tests {
     fn sess(status: Status, todos: Vec<Todo>) -> Session {
         Session {
             id: "s".into(), parent: String::new(), project: "X".into(), cwd: String::new(), transcript: String::new(),
-            color: 0, status, todos, finished: None, claude_pid: None, terminal_pid: None, changed_at: 0,
+            color: 0, status, todos, finished: None, claude_pid: None, terminal_pid: None, changed_at: 0, finished_at: 0, dismissed: false,
         }
     }
 
@@ -906,7 +906,7 @@ mod tests {
     fn command_refused_while_away_off() {
         let (mut p, rx) = paired(); p.run_cmd = fake_run;
         p.incoming(text(7, "/claude agent", None), &two(), Instant::now());
-        assert_eq!(sent_texts(&rx), vec!["Turn Away on to use commands"]);
+        assert_eq!(sent_texts(&rx), vec!["Turn on Away and Send to Telegram to use commands"]);
     }
     #[test]
     fn usage_reply_runs_nothing() {

@@ -1,4 +1,4 @@
-//! Spec 9a: risky shell commands always come to the island for Allow/Deny.
+//! Spec 9a: risky shell commands come to the island (or Telegram) for Allow/Deny, unless Away is on with no phone.
 
 //!
 //! No shell parsing: the whole command becomes a flat list of words, so wrappers (`sudo`, `bash -c`,

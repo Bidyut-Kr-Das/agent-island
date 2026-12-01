@@ -283,7 +283,9 @@ fn forward_with_token(name: &str, spawn: bool, event: Value, gated: bool, token:
     }
     let wait = Duration::from_secs(605);
     if gated {
-        return Some(gated_output(&read_reply(f, wait), &event));
+        let d = read_reply(f, wait);
+        // Away on with no phone: print nothing, so Claude Code's own permission mode decides.
+        return Some(if decision(&d) == Some("skip") { String::new() } else { gated_output(&d, &event) });
     }
     if ask {
         return ask_output(to_reply(&read_reply(f, wait)), &event);
@@ -558,6 +560,14 @@ mod tests {
         let name = format!(r"\\.\pipe\ai-test-gtimeout-{}", std::process::id());
         let t = serve(&name, Some("{\"decision\":\"timeout\"}\n"));
         assert_eq!(run_with(&name, false, GATED), Some(want));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn gated_skip_prints_nothing() {
+        let name = format!(r"\\.\pipe\ai-test-gskip-{}", std::process::id());
+        let t = serve(&name, Some("{\"decision\":\"skip\"}\n"));
+        assert_eq!(run_with(&name, false, GATED).as_deref(), Some(""), "Claude Code decides");
         t.join().unwrap();
     }
 

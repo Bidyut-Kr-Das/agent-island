@@ -32,16 +32,17 @@ pub enum Msg {
 /// Island wait for a card: normal, and while away.
 const WAIT: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(600));
 
-/// Fails if another island already owns the pipe. `away` makes cards wait 600 s and holds questions.
-pub fn spawn(tx: Sender<Msg>, wake: impl Fn() + Send + Clone + 'static, away: Arc<AtomicBool>) -> std::io::Result<()> {
+/// Fails if another island already owns the pipe. `away` (Telegram routed) makes cards wait 600 s and
+/// holds questions. `free` (the Away switch) without `away` lets Claude Code decide gated commands.
+pub fn spawn(tx: Sender<Msg>, wake: impl Fn() + Send + Clone + 'static, away: Arc<AtomicBool>, free: Arc<AtomicBool>) -> std::io::Result<()> {
     let mut server = Server::create_first()?;
     std::thread::spawn(move || {
         loop {
             match server.accept() {
                 Ok(f) => {
-                    let (tx, wake, away) = (tx.clone(), wake.clone(), away.clone());
+                    let (tx, wake, away, free) = (tx.clone(), wake.clone(), away.clone(), free.clone());
                     std::thread::spawn(move || {
-                        let _ = serve(f, &tx, &wake, &away, WAIT);
+                        let _ = serve(f, &tx, &wake, &away, &free, WAIT);
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -53,7 +54,7 @@ pub fn spawn(tx: Sender<Msg>, wake: impl Fn() + Send + Clone + 'static, away: Ar
 
 /// Any failure (bad JSON, broken pipe, dead receiver) just ends this connection thread.
 /// `wait` is (normal, away) so tests can shrink the windows.
-fn serve(f: std::fs::File, tx: &Sender<Msg>, wake: &impl Fn(), away: &AtomicBool, wait: (Duration, Duration)) -> Option<()> {
+fn serve(f: std::fs::File, tx: &Sender<Msg>, wake: &impl Fn(), away: &AtomicBool, free: &AtomicBool, wait: (Duration, Duration)) -> Option<()> {
     let mut line = String::new();
     BufReader::new(&f).read_line(&mut line).ok()?;
     let mut v: Value = serde_json::from_str(&line).ok()?;
@@ -72,6 +73,13 @@ fn serve(f: std::fs::File, tx: &Sender<Msg>, wake: &impl Fn(), away: &AtomicBool
     // The hook ran the command gate (spec 9a); only its envelope flag counts, never a field in the event.
     let gated = v["gated"] == true;
     let is_away = away.load(Ordering::Relaxed);
+    // Away on with no phone to ask: no card, the hook prints nothing and Claude Code decides.
+    let gated = if gated && !is_away && free.load(Ordering::Relaxed) {
+        (&f).write_all(b"{\"decision\":\"skip\"}\n").ok()?;
+        false
+    } else {
+        gated
+    };
     if let Some(o) = raw.as_object_mut() {
         o.insert("gated".into(), gated.into());
     }
@@ -150,7 +158,7 @@ mod tests {
         let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
         std::thread::spawn(move || {
             let f = server.accept().unwrap();
-            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(away), wait);
+            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(away), &AtomicBool::new(false), wait);
         });
         let (mut c, _) = crate::pipe::connect_to(&name).unwrap();
         c.write_all(format!("{envelope}\n").as_bytes()).unwrap();
@@ -177,7 +185,7 @@ mod tests {
         c.write_all(b"{\"event\":{\"hook_event_name\":\"UserPromptSubmit\"},\"chain\":[]}\n").unwrap();
         drop(c);
         std::thread::spawn(move || {
-            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(true), WAIT);
+            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(true), &AtomicBool::new(false), WAIT);
         });
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Msg::Event { .. }));
     }
@@ -196,7 +204,7 @@ mod tests {
         let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
         std::thread::spawn(move || {
             let f = server.accept().unwrap();
-            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(false), WAIT);
+            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(false), &AtomicBool::new(false), WAIT);
         });
         let (mut c, _) = crate::pipe::connect_to(&name).unwrap();
         c.write_all(b"{\"listen\": \"\", \"cwd\": \"x\", \"chain\": []}\n").unwrap();
@@ -274,6 +282,24 @@ mod tests {
         let Msg::Event { raw, reply, .. } = msg else { panic!() };
         assert!(reply.is_some());
         assert_eq!(raw["gated"], true);
+    }
+
+    #[test]
+    fn gated_skips_when_away_on_without_phone() {
+        let name = format!(r"\\.\pipe\ai-test-srv-gfree-{}", std::process::id());
+        let mut server = Server::create_first_named(&name).unwrap();
+        let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
+        std::thread::spawn(move || {
+            let f = server.accept().unwrap();
+            let _ = serve(f, &tx, &|| {}, &AtomicBool::new(false), &AtomicBool::new(true), WAIT);
+        });
+        let (mut c, _) = crate::pipe::connect_to(&name).unwrap();
+        let ev = serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "PowerShell"});
+        c.write_all(format!("{}\n", serde_json::json!({"event": ev, "chain": [], "gated": true})).as_bytes()).unwrap();
+        let Msg::Event { raw, reply, .. } = rx.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!() };
+        assert!(reply.is_none(), "no card");
+        assert_eq!(raw["gated"], false);
+        assert_eq!(read_all(c), "{\"decision\":\"skip\"}\n");
     }
 
     fn ask_envelope() -> Value {

@@ -4,6 +4,16 @@ Each `## [x.y.z]` section is the release note for tag `vx.y.z`. The release work
 
 ## [Unreleased]
 
+### Changed
+- Away no longer needs a phone and is on by default. With Away on and no phone sending, the island does not gate commands: Claude Code's own permission mode decides. With Away off, gated commands show the Allow/Deny card.
+- A new **Send to Telegram** switch pauses all Telegram traffic without unpairing.
+- The Telegram part of Settings is a section that opens on a click.
+
+### Fixed
+- The "Has a question" card has a × that closes it. It comes back when that session asks a new question.
+- The finished label hides 10 s after the turn ends. The blob keeps its done look.
+- The island no longer stays behind other windows. Windows could drop it below them; it now comes back on top each time another window becomes active.
+
 ## [0.2.9] - 2026-11-25
 
 ### Fixed

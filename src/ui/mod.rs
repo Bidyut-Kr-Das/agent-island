@@ -26,6 +26,10 @@ pub struct Core {
     /// Session id to its transcript length at the last prompt: the turns watched for Esc.
     turns: HashMap<String, u64>,
     tx: Sender<Msg>,
+    /// The Away switch, shared with the pipe server (on by default).
+    pub away: Arc<AtomicBool>,
+    /// The Send to Telegram switch (on by default).
+    pub telegram: bool,
 }
 
 const PRUNE_EVERY: Duration = Duration::from_secs(3);
@@ -33,7 +37,7 @@ const EXIT_AFTER_EMPTY: Duration = Duration::from_secs(3);
 
 impl Core {
     pub fn new(tx: Sender<Msg>) -> Core {
-        Core { state: State::default(), replies: HashMap::new(), phone: crate::phone::Phone::new(tx.clone()), empty_since: None, last_prune: None, turns: HashMap::new(), tx }
+        Core { state: State::default(), replies: HashMap::new(), phone: crate::phone::Phone::new(tx.clone()), empty_since: None, last_prune: None, turns: HashMap::new(), tx, away: Arc::new(AtomicBool::new(true)), telegram: true }
     }
 
     pub fn handle(&mut self, msg: Msg, now: u64) {
@@ -47,9 +51,7 @@ impl Core {
                     if changed && (empty || self.phone.chat.load(Ordering::Relaxed) != 0) {
                         self.phone.autostart(!empty);
                     }
-                    if (empty || self.phone.chat.load(Ordering::Relaxed) == 0) && self.phone.away.load(Ordering::Relaxed) {
-                        self.set_away(false);
-                    }
+                    self.route();
                 }
                 let Some(ev) = event::parse(&raw) else { return };
                 if ev.name == "SessionEnd" {
@@ -160,7 +162,7 @@ impl Core {
                 let action = self.phone.incoming(m, &self.state.sessions, Instant::now());
                 if let crate::phone::Action::Away(on) = action {
                     self.set_away(on);
-                    self.phone.say(if self.phone.away.load(Ordering::Relaxed) { "Away on" } else { "Away off" }, vec![]);
+                    self.phone.say(if on { "Away on" } else { "Away off" }, vec![]);
                 } else if let crate::phone::Action::Answer(id, r, tap) = action {
                     let text = if self.replies.contains_key(&id) {
                         let o = match r {
@@ -179,25 +181,41 @@ impl Core {
                         self.phone.settle(tap, text);
                     }
                 }
+                // Pairing happens inside incoming: route Telegram at once, not at the next hook event.
+                self.route();
             }
         }
     }
 
-    /// Away can be on only while paired. Turning it off releases everything waiting.
     /// Drops the reply Senders of cards and held questions that are gone, which releases their waiting hooks.
     fn release_dead(&mut self) {
         let (perms, asks) = (&self.state.permissions, &self.phone.asks);
         self.replies.retain(|id, _| perms.iter().any(|p| p.req_id == *id) || asks.contains_key(id));
     }
 
+    /// The Away switch: on, gated commands go to Telegram when it is routed, else Claude Code decides.
     pub fn set_away(&mut self, on: bool) {
-        if on && self.phone.chat.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        let was = self.phone.away.swap(on, Ordering::Relaxed);
+        self.away.store(on, Ordering::Relaxed);
         if let Some(p) = &self.phone.settings {
             let _ = settings::set(p, "away", on.into());
         }
+        self.route();
+    }
+
+    /// The Send to Telegram switch: off pauses all Telegram traffic and keeps the pairing.
+    pub fn set_telegram(&mut self, on: bool) {
+        self.telegram = on;
+        if let Some(p) = &self.phone.settings {
+            let _ = settings::set(p, "telegram", on.into());
+        }
+        self.route();
+    }
+
+    /// Telegram gets traffic only with Away on, Send to Telegram on and a paired phone with a token.
+    /// Routing turning off releases everything waiting on the phone.
+    pub fn route(&mut self) {
+        let on = self.away.load(Ordering::Relaxed) && self.telegram && self.listening();
+        let was = self.phone.away.swap(on, Ordering::Relaxed);
         if was && !on {
             // Held questions: dropping the sender makes the server write skip, so the dialog opens in the terminal.
             let ids: Vec<u64> = self.phone.asks.keys().copied().collect();
@@ -219,7 +237,7 @@ impl Core {
 
     pub fn disconnect(&mut self) {
         self.phone.disconnect();
-        self.set_away(false);
+        self.route();
     }
 
     pub fn answer(&mut self, req_id: u64, r: Reply) {
@@ -288,8 +306,13 @@ pub(crate) fn wake() {
 /// Runs the island until every session is gone. Returns at once if another island owns the pipe.
 pub fn run() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let away = Arc::new(AtomicBool::new(false));
-    if crate::server::spawn(tx.clone(), wake, away.clone()).is_err() {
+    // Load the switches before the server answers the hook event that started the island; route() refines them later.
+    let p = settings::path();
+    let on = p.as_deref().is_none_or(settings::load_away);
+    let paired = p.as_deref().is_some_and(|p| settings::load_chat(p).is_some() && settings::load_token(p).is_some());
+    let routed = Arc::new(AtomicBool::new(on && paired && p.as_deref().is_none_or(settings::load_telegram)));
+    let away = Arc::new(AtomicBool::new(on));
+    if crate::server::spawn(tx.clone(), wake, routed.clone(), away.clone()).is_err() {
         return;
     }
     let viewport = ViewportBuilder::default()
@@ -313,11 +336,12 @@ pub fn run() {
             win::no_frame(hwnd);
             let side = settings::path().map(|p| settings::load_from(&p)).unwrap_or_default();
             win::place(hwnd, side);
+            win::keep_on_top(hwnd);
             let mut core = Core::new(tx.clone());
             core.phone.chat.store(settings::path().and_then(|p| settings::load_chat(&p)).unwrap_or(0), Ordering::Relaxed);
-            core.phone.away = away.clone();
-            // Away survives a restart only while still paired.
-            away.store(core.phone.chat.load(Ordering::Relaxed) != 0 && settings::path().is_some_and(|p| settings::load_away(&p)), Ordering::Relaxed);
+            core.phone.away = routed;
+            core.away = away.clone();
+            core.telegram = settings::path().is_none_or(|p| settings::load_telegram(&p));
             core.phone.settings = settings::path();
             // Paired with a stored token: listen right away. Rewriting the login entry refreshes the exe path after plugin updates.
             if core.phone.chat.load(Ordering::Relaxed) != 0
@@ -326,6 +350,7 @@ pub fn run() {
                 core.phone.set_token(t);
             }
             core.phone.autostart(!core.phone.token().is_empty());
+            core.route();
             theme::setup_fonts(&cc.egui_ctx);
             let _ = CTX.set(cc.egui_ctx.clone());
             // Test hook, debug builds only: AGENT_ISLANDS_OPEN=<session id> opens the panel on that session once it exists.
@@ -334,7 +359,7 @@ pub fn run() {
             #[cfg(not(debug_assertions))]
             let open_req = None;
             let app = App {
-                core, rx, hwnd, region: Vec::new(), trimmed: false, selected: None, open_req, was_down: false, side, settings_open: false, arming: None, press_at: f64::NEG_INFINITY,
+                core, rx, hwnd, region: Vec::new(), trimmed: false, selected: None, open_req, was_down: false, side, settings_open: false, telegram_open: false, arming: None, press_at: f64::NEG_INFINITY,
                 // Test hook, debug builds only: AGENT_ISLANDS_CLICK=allow|deny answers the first permission card 1 s after it shows.
                 #[cfg(debug_assertions)]
                 auto_click: parse_click(std::env::var("AGENT_ISLANDS_CLICK").ok().as_deref()),
@@ -364,6 +389,8 @@ struct App {
     was_down: bool,
     side: Side,
     settings_open: bool,
+    /// The Telegram section of the settings card is open.
+    telegram_open: bool,
     /// Pointer history for the permission card on screen.
     arming: Option<views::Arming>,
     /// When the latest mouse press started (egui time).
@@ -464,22 +491,32 @@ impl eframe::App for App {
                 (rect, 8.0)
             }
             View::Waiting(id) => {
-                let (rect, go) = views::waiting_card(ui, &self.core, &id, r, self.side, t);
-                let s = self.core.state.sessions.iter().find(|s| s.id == id);
-                if go && let Some(s) = s {
-                    go_to_terminal(s);
+                let (rect, go, close) = views::waiting_card(ui, &self.core, &id, r, self.side, t);
+                if let Some(s) = self.core.state.sessions.iter_mut().find(|s| s.id == id) {
+                    if close {
+                        s.dismissed = true;
+                        // A panel selected before the card came would open in its place.
+                        self.selected = None;
+                    } else if go {
+                        go_to_terminal(s);
+                    }
                 }
                 (rect, 8.0)
             }
             View::Panel | View::Pill if self.settings_open => {
-                let (rect, clicked, away, disconnect) = views::settings_card(ui, r, self.side, self.core.phone.away.load(Ordering::Relaxed), &phone);
-                if let Some(v) = away {
+                let sw = views::Switches { away: self.core.away.load(Ordering::Relaxed), routed: self.core.phone.away.load(Ordering::Relaxed), telegram: self.core.telegram };
+                let (rect, click) = views::settings_card(ui, r, self.side, &sw, self.telegram_open, &phone);
+                if let Some(v) = click.away {
                     self.core.set_away(v);
                 }
-                if disconnect {
+                if let Some(v) = click.telegram {
+                    self.core.set_telegram(v);
+                }
+                if click.disconnect {
                     self.core.disconnect();
                 }
-                if let Some(side) = clicked {
+                self.telegram_open ^= click.toggle;
+                if let Some(side) = click.side {
                     if let Some(p) = settings::path() {
                         let _ = settings::save_to(&p, side);
                     }
@@ -497,7 +534,7 @@ impl eframe::App for App {
                     (panel, 8.0)
                 } else {
                     finished_only = true;
-                    let (rect, open) = views::finished_pill(ui, &self.core, r, self.side);
+                    let (rect, open) = views::finished_pill(ui, &self.core, r, self.side, now_ms);
                     if let Some(id) = open {
                         self.open_finished(id);
                     }
@@ -561,6 +598,37 @@ mod win {
             let (x, y) = (x.round() as i32, work.top + ((96.0 - MARGIN) * k).round() as i32);
             let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    static ISLAND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// Windows can drop a never-activated topmost window below normal windows while WS_EX_TOPMOST
+    /// stays set, and nothing raises it again. Each foreground change re-checks it (no timer).
+    /// The out-of-context hook runs on this (UI) thread's message loop; it lives until the process exits.
+    pub fn keep_on_top(hwnd: HWND) {
+        use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+        unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+            let hwnd = HWND(ISLAND.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
+            if sunk(hwnd) {
+                let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+            }
+        }
+        ISLAND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT) };
+    }
+
+    /// A visible window without WS_EX_TOPMOST sits above `hwnd`.
+    pub fn sunk(hwnd: HWND) -> bool {
+        let mut h = hwnd;
+        unsafe {
+            while let Ok(p) = GetWindow(h, GW_HWNDPREV) {
+                h = p;
+                if IsWindowVisible(h).as_bool() && GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Left button down now, or pressed since the last call (so short clicks between frames count).
@@ -821,19 +889,40 @@ mod tests {
     }
 
     fn paired_core() -> Core {
-        let c = Core::new(channel().0);
+        let mut c = Core::new(channel().0);
         c.phone.chat.store(7, Ordering::Relaxed);
+        c.phone.set_token_for_test("t");
         c
     }
 
     #[test]
-    fn set_away_on_needs_pairing() {
+    fn pairing_routes_telegram_at_once() {
+        let mut c = Core::new(channel().0);
+        c.phone = crate::phone::Phone::with_out(channel().0);
+        c.phone.set_token_for_test("t");
+        let code = c.phone.code.clone();
+        c.handle(Msg::Phone(crate::telegram::Incoming::Text { chat: 5, text: code, reply_to: None, date: i64::MAX }), 1);
+        assert_eq!(c.phone.chat.load(Ordering::Relaxed), 5);
+        assert!(c.phone.away.load(Ordering::Relaxed), "Away and Send to Telegram are on by default");
+    }
+
+    #[test]
+    fn telegram_routed_only_with_away_switch_and_pairing() {
+        let routed = |c: &Core| c.phone.away.load(Ordering::Relaxed);
         let mut c = Core::new(channel().0);
         c.set_away(true);
-        assert!(!c.phone.away.load(Ordering::Relaxed));
+        assert!(c.away.load(Ordering::Relaxed) && !routed(&c), "Away works without a phone");
         c.phone.chat.store(7, Ordering::Relaxed);
-        c.set_away(true);
-        assert!(c.phone.away.load(Ordering::Relaxed));
+        c.route();
+        assert!(!routed(&c), "no token");
+        c.phone.set_token_for_test("t");
+        c.route();
+        assert!(routed(&c));
+        c.set_telegram(false);
+        assert!(!routed(&c) && c.phone.chat.load(Ordering::Relaxed) == 7, "paused, still paired");
+        c.set_telegram(true);
+        c.set_away(false);
+        assert!(!routed(&c));
     }
 
     #[test]
@@ -841,6 +930,7 @@ mod tests {
         let (otx, orx) = channel();
         let mut c = paired_core();
         c.phone = crate::phone::Phone::with_out(otx);
+        c.phone.set_token_for_test("t");
         c.phone.chat.store(7, Ordering::Relaxed);
         c.handle(Msg::Phone(crate::telegram::Incoming::Text { chat: 7, text: "/away on".into(), reply_to: None, date: i64::MAX }), 1);
         assert!(c.phone.away.load(Ordering::Relaxed));
@@ -918,6 +1008,7 @@ mod tests {
         let (otx, orx) = channel();
         let mut c = Core::new(channel().0);
         c.phone = crate::phone::Phone::with_out(otx);
+        c.phone.set_token_for_test("t");
         c.phone.chat.store(7, Ordering::Relaxed);
         let (rx, id) = event(&mut c, "PermissionRequest", "s", true).unwrap();
         let (_rx2, late) = event(&mut c, "PermissionRequest", "t", true).unwrap();
@@ -948,6 +1039,7 @@ mod tests {
         let (otx, orx) = channel();
         let mut c = Core::new(channel().0);
         c.phone = crate::phone::Phone::with_out(otx);
+        c.phone.set_token_for_test("t");
         c.phone.chat.store(7, Ordering::Relaxed);
         let (rx, id) = event(&mut c, "PermissionRequest", "s", true).unwrap();
         while orx.try_recv().is_ok() {}
@@ -976,6 +1068,7 @@ mod tests {
         let (otx, orx) = channel();
         let mut c = Core::new(channel().0);
         c.phone = crate::phone::Phone::with_out(otx);
+        c.phone.set_token_for_test("t");
         c.phone.chat.store(7, Ordering::Relaxed);
         c.set_away(true);
         (c, orx)
@@ -1065,6 +1158,20 @@ mod tests {
     }
 
     #[test]
+    fn sunk_when_a_normal_window_is_above() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        let make = |ex: WINDOW_EX_STYLE| unsafe {
+            CreateWindowExW(ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, -32000, -32000, 1, 1, None, None, None, None).unwrap()
+        };
+        let low = make(WINDOW_EX_STYLE(0));
+        let top = make(WS_EX_TOPMOST);
+        let _above = make(WINDOW_EX_STYLE(0));
+        assert!(win::sunk(low), "normal window above a normal one");
+        assert!(!win::sunk(top), "topmost stays above normal windows");
+    }
+
+    #[test]
     fn style_has_no_frame_or_caption() {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let s = win::style((WS_VISIBLE | WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as isize);
@@ -1102,6 +1209,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ai-hooktok-{}.json", std::process::id()));
         let mut c = Core::new(channel().0);
         c.phone = crate::phone::Phone::with_out(channel().0);
+        c.phone.set_token_for_test("t");
         c.phone.settings = Some(p.clone());
         c.phone.save_token = fake_save;
         let tok = |c: &mut Core, t: &str| c.handle(Msg::Event { raw: raw("PreToolUse", "s"), chain: vec![], reply: None, token: Some(t.into()) }, 1);
