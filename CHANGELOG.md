@@ -2,6 +2,11 @@
 
 Each `## [x.y.z]` section is the release note for tag `vx.y.z`. The release workflow publishes the section that matches the pushed tag, so write the section before you tag.
 
+## [0.2.11] - 2026-12-03
+
+### Fixed
+- Session blobs no longer come and go on their own after Claude Code updates itself. The update renames the running `claude.exe`, and the island took those sessions for closed. The island now removes a session when its Claude process exits, without checking every few seconds.
+
 ## [0.2.10] - 2026-12-01
 
 ### Changed
