@@ -326,13 +326,20 @@ impl State {
         }
     }
 
-    /// Drops sessions whose claude process is gone, and sessions with no known claude pid that have been
-    /// silent for STALE_MS and are not waiting on the user (`now` in ms, like `changed_at`).
-    pub fn prune(&mut self, alive: impl Fn(u32) -> bool, now: u64) {
-        self.sessions.retain(|s| match s.claude_pid {
-            Some(pid) => alive(pid),
-            None => matches!(s.status, Status::Waiting(_)) || now.saturating_sub(s.changed_at) < STALE_MS,
-        });
+    /// Drops sessions with no known claude pid that have been silent for STALE_MS and are not waiting
+    /// on the user (`now` in ms, like `changed_at`). Sessions with a pid leave through `exited`.
+    pub fn prune(&mut self, now: u64) {
+        self.sessions.retain(|s| s.claude_pid.is_some() || matches!(s.status, Status::Waiting(_)) || now.saturating_sub(s.changed_at) < STALE_MS);
+        self.drop_orphan_permissions();
+    }
+
+    /// Drops the sessions whose claude process `pid` has exited.
+    pub fn exited(&mut self, pid: u32) {
+        self.sessions.retain(|s| s.claude_pid != Some(pid));
+        self.drop_orphan_permissions();
+    }
+
+    fn drop_orphan_permissions(&mut self) {
         let sessions = &self.sessions;
         self.permissions.retain(|p| sessions.iter().any(|s| s.id == p.session_id));
     }
@@ -901,13 +908,13 @@ mod tests {
     }
 
     #[test]
-    fn prune_removes_dead_claude_pid() {
+    fn exited_removes_that_pids_sessions() {
         let mut s = State::default();
         s.apply(&ev("SessionStart", "a", json!({})), Pids { claude: Some(1), terminal: None }, 1);
         s.apply(&ev("SessionStart", "b", json!({})), Pids { claude: Some(2), terminal: None }, 1);
         go(&mut s, "SessionStart", "c", json!({}));
         perm(&mut s, "a", "Bash");
-        s.prune(|pid| pid == 2, 1);
+        s.exited(1);
         let ids: Vec<_> = s.sessions.iter().map(|x| x.id.as_str()).collect();
         assert_eq!(ids, vec!["b", "c"]);
         assert!(s.permissions.is_empty());
@@ -920,7 +927,7 @@ mod tests {
         perm(&mut s, "waiting", "Bash");
         let now = 1 + 30 * 60 * 1000;
         s.apply(&ev("PostToolUse", "fresh", json!({})), Pids::default(), now - 1000);
-        s.prune(|_| true, now);
+        s.prune(now);
         let ids: Vec<_> = s.sessions.iter().map(|x| x.id.as_str()).collect();
         assert_eq!(ids, vec!["waiting", "fresh"]);
     }

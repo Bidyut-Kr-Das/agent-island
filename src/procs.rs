@@ -8,7 +8,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    INFINITE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::PWSTR;
 
@@ -87,9 +87,20 @@ pub fn is_alive(pid: u32) -> bool {
     .unwrap_or(false)
 }
 
-/// Alive and still `claude.exe` (the name `find_pids` keys on): a reused pid belongs to another program.
-pub fn is_claude(pid: u32) -> bool {
-    is_alive(pid) && with_process(pid, image_path).is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("claude.exe")))
+/// Calls `gone` on a new thread once `pid` exits; at once if it cannot be opened (already gone).
+/// The kernel signals the handle on exit, so this waits without polling, and the open handle keeps
+/// the pid from being reused meanwhile.
+pub fn on_exit(pid: u32, gone: impl FnOnce() + Send + 'static) {
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok().map(|h| h.0 as usize);
+    std::thread::spawn(move || {
+        if let Some(h) = h.map(|h| HANDLE(h as _)) {
+            unsafe {
+                WaitForSingleObject(h, INFINITE);
+                let _ = CloseHandle(h);
+            }
+        }
+        gone();
+    });
 }
 
 fn image_path(h: HANDLE) -> Option<PathBuf> {
@@ -168,8 +179,20 @@ mod tests {
     fn is_alive_self_true_and_bogus_false() {
         assert!(is_alive(std::process::id()));
         assert!(!is_alive(u32::MAX - 3));
-        assert!(!is_claude(std::process::id()), "alive, but not claude.exe: a reused pid");
-        assert!(!is_claude(u32::MAX - 3));
+    }
+
+    #[test]
+    fn on_exit_fires_when_the_process_ends_and_at_once_for_a_bad_pid() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut child = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let t = tx.clone();
+        on_exit(child.id(), move || t.send("child").unwrap());
+        on_exit(u32::MAX - 3, move || tx.send("bad").unwrap());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok("bad"));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "fired while alive");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok("child"));
     }
 
     #[test]

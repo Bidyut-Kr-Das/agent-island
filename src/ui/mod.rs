@@ -9,7 +9,7 @@ use crate::server::Msg;
 use crate::settings::{self, Side};
 use crate::{event, hook::Reply, procs, state::State};
 use eframe::egui::{self, Pos2, ViewportBuilder, ViewportCommand};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,8 @@ pub struct Core {
     /// Session id to its transcript length at the last prompt: the turns watched for Esc.
     turns: HashMap<String, u64>,
     tx: Sender<Msg>,
+    /// Claude pids with a thread waiting for their exit.
+    watched: HashSet<u32>,
     /// The Away switch, shared with the pipe server (on by default).
     pub away: Arc<AtomicBool>,
     /// The Send to Telegram switch (on by default).
@@ -37,10 +39,36 @@ const EXIT_AFTER_EMPTY: Duration = Duration::from_secs(3);
 
 impl Core {
     pub fn new(tx: Sender<Msg>) -> Core {
-        Core { state: State::default(), replies: HashMap::new(), phone: crate::phone::Phone::new(tx.clone()), empty_since: None, last_prune: None, turns: HashMap::new(), tx, away: Arc::new(AtomicBool::new(true)), telegram: true }
+        Core { state: State::default(), replies: HashMap::new(), phone: crate::phone::Phone::new(tx.clone()), empty_since: None, last_prune: None, turns: HashMap::new(), tx, watched: HashSet::new(), away: Arc::new(AtomicBool::new(true)), telegram: true }
     }
 
     pub fn handle(&mut self, msg: Msg, now: u64) {
+        self.handle_msg(msg, now);
+        self.watch_exits();
+    }
+
+    /// Each new claude pid gets a thread that reports its exit: sessions leave on that event, not on a check.
+    fn watch_exits(&mut self) {
+        for pid in self.state.sessions.iter().filter_map(|s| s.claude_pid) {
+            if self.watched.insert(pid) {
+                let tx = self.tx.clone();
+                procs::on_exit(pid, move || {
+                    let _ = tx.send(Msg::Exited(pid));
+                    wake();
+                });
+            }
+        }
+    }
+
+    /// Pruned or exited sessions never send SessionEnd: drop their phone state and release their held questions.
+    fn drop_gone(&mut self) {
+        self.phone.forget_gone(&self.state.sessions);
+        self.release_dead();
+        let sessions = &self.state.sessions;
+        self.turns.retain(|id, _| sessions.iter().any(|s| s.id == *id));
+    }
+
+    fn handle_msg(&mut self, msg: Msg, now: u64) {
         match msg {
             Msg::Event { raw, chain, reply, token } => {
                 if let Some(t) = token {
@@ -134,6 +162,11 @@ impl Core {
                     });
                 }
                 self.phone.listen(session_id, pipe);
+            }
+            Msg::Exited(pid) => {
+                self.watched.remove(&pid);
+                self.state.exited(pid);
+                self.drop_gone();
             }
             Msg::Timeout(id) => {
                 self.phone.drop_ask(id);
@@ -251,12 +284,9 @@ impl Core {
     pub fn tick(&mut self, now: Instant, now_ms: u64) -> bool {
         if self.last_prune.is_none_or(|t| now.duration_since(t) >= PRUNE_EVERY) {
             self.last_prune = Some(now);
-            self.state.prune(procs::is_claude, now_ms);
-            // Pruned sessions never send SessionEnd: drop their phone state and release their held questions.
-            self.phone.forget_gone(&self.state.sessions);
-            self.release_dead();
+            self.state.prune(now_ms);
+            self.drop_gone();
             let sessions = &self.state.sessions;
-            self.turns.retain(|id, _| sessions.iter().any(|s| s.id == *id));
             let watch: Vec<_> = sessions
                 .iter()
                 .filter(|s| s.status != crate::state::Status::Idle)
@@ -1227,15 +1257,19 @@ mod tests {
     }
 
     #[test]
-    fn prune_forgets_phone_state() {
+    fn exit_forgets_phone_state() {
         let (mut c, _orx) = away_core();
+        let (mtx, mrx) = channel();
+        c.tx = mtx;
         let (srv, _cli) = pipe_pair("pr");
         c.handle(Msg::Listen { session_id: "s".into(), cwd: "x".into(), chain: vec![], pipe: srv }, 1);
         let (rx, id) = ask_event(&mut c, "s");
         c.handle(Msg::Sent { message_id: 5, session_id: "s".into(), tag: None }, 1);
-        // A pid that cannot be opened counts as dead: prune drops the session.
+        // A pid that cannot be opened counts as exited at once.
         c.state.sessions[0].claude_pid = Some(u32::MAX - 3);
-        c.tick(Instant::now(), 1);
+        c.handle(Msg::Sent { message_id: 6, session_id: "s".into(), tag: None }, 1);
+        let Ok(m @ Msg::Exited(_)) = mrx.recv_timeout(Duration::from_secs(5)) else { panic!("no exit event") };
+        c.handle(m, 1);
         assert!(c.state.sessions.is_empty());
         assert!(c.phone.asks.is_empty() && c.phone.sent.is_empty() && !c.replies.contains_key(&id));
         assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));

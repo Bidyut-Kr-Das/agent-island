@@ -23,6 +23,8 @@ pub enum Msg {
     Replay { session_id: String, todos: Vec<crate::state::Todo> },
     /// A worker found the Esc marker in the transcript of the turn that began at byte `since`.
     Interrupted { session_id: String, since: u64 },
+    /// A session's claude process exited.
+    Exited(u32),
     /// From the Telegram poller.
     Phone(crate::telegram::Incoming),
     /// A session's message was sent to Telegram as `message_id`.
