@@ -5,7 +5,7 @@
     {
       "name": "agent-islands",
       "description": "Dynamic-island overlay for Claude Code sessions",
-      "source": { "source": "archive", "url": "https://github.com/Bidyut-Kr-Das/agent-island/releases/download/v0.2.9/agent-islands.zip", "sha256": "6c3ea0b9a8254e2bcc29f8ed2568f8c56b016cffc0736747877bb6b9105c3f00" }
+      "source": { "source": "archive", "url": "https://github.com/Bidyut-Kr-Das/agent-island/releases/download/v0.2.10/agent-islands.zip", "sha256": "a4e8fa67cb0175b751614177e2bb742b0f201a2294016351b2a5f934fc1d24b3" }
     }
   ]
 }
